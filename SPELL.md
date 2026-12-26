@@ -121,6 +121,12 @@ WARD verdict=blocked profile=strict reasons=<comma-joined reasons>
 
 Strict reasons stand in a fixed order. The type reasons stand first. The signature reason stands next. The field reasons stand in field order. The missing field reasons stand next. The noncanonical reason stands last.
 
+## The inspection decode
+
+The strict profile reads its fields through the package inspection decode when the gated decode refuses the blob. The gated decode refuses a transaction type code the profile does not assign. The strict profile names that defect itself, as `strict_unknown_type`. A structural fault refuses on both paths, and the verdict stays `WARD_ERROR bad_blob`. The limited profile does not read through the inspection decode. The limited profile keeps the gated decode only.
+
+Batch D taught the gated decode to refuse unknown-type blobs whole. The refusal took the `strict_unknown_type` verdict with it. Fresh source and the pre-built binary disagreed on the same blob. Mike's ruling of 2026-12-25 restored the classification. The strict profile classifies through the inspection path again. Fresh source and the rebuilt binary agree. The full test suite passes. The cross-check stands at Level 1 agreement 216 of 216, Level 2 adversarial 20 of 20, and the strict corpus 27 of 27, all against the rebuilt binary. The Batch D record carries the finding and its closure.
+
 ## Shared package debt
 
 The shared xrpl package exports no signature state classifier. This spell holds a local classifier. Blood Covenant holds an exact copy. The classifier belongs in the shared package. The debt stands recorded here and in the Covenant chapter.

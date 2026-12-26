@@ -348,6 +348,14 @@ pub fn evaluate(blob_hex: str, rule_args: Vec<str>) -> (str, u8) {
 // too. The supported types are Payment, TrustSet,
 // OfferCreate, and AccountSet.
 //
+// The strict profile reads its fields through the package's
+// inspection decode when the gated decode refuses the blob.
+// The gated decode refuses a type code the profile does not
+// assign. The strict profile names that defect itself, as
+// strict_unknown_type. Mike's ruling of 2026-12-25 restored
+// this classification after Batch D's gated decode took it.
+// The Batch D record carries the finding and its closure.
+//
 // Strict reasons:
 //   strict_unknown_type
 //   strict_unsupported_type:<TxTypeName>
@@ -440,7 +448,18 @@ pub fn evaluate_strict(blob_hex: str, rule_args: Vec<str>) -> (str, u8) {
     let fields: Vec<xrpl.Field> = []
     match xrpl.decode_blob(bytes) {
         Option.Some(fs) => fields = fs,
-        Option.None => return ("WARD_ERROR bad_blob", 2),
+        Option.None => {
+            // The gated decode refuses a blob whose type code
+            // the profile does not assign. The strict profile
+            // exists to classify that defect itself, so it
+            // reads the fields through the package's inspection
+            // decode. A structural fault refuses on both paths,
+            // and the verdict stays WARD_ERROR bad_blob.
+            match xrpl.decode_blob_inspect(bytes) {
+                Option.Some(fs) => fields = fs,
+                Option.None => return ("WARD_ERROR bad_blob", 2),
+            }
+        }
     }
     if fields.len() == 0 { return ("WARD_ERROR bad_blob", 2) }
     let field_count: u64 = fields.len()
