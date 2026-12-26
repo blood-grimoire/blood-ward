@@ -18,6 +18,12 @@ namespace blood_ward
 // Stdio only.
 //
 // Usage: blood_ward <blob-hex> [rule ...]
+//        blood_ward strict <blob-hex> [rule ...]
+//   The first form runs the limited profile. The limited
+//   profile is for inspection. The second form runs the
+//   strict profile. The strict profile is the pre-signing
+//   gate. The strict profile stands documented below its
+//   own heading in this file.
 //   Each rule is one of:
 //     deny:<FieldName>   block when the field is present
 //     maxfee:<drops>     block when Fee exceeds the limit
@@ -106,35 +112,119 @@ priv fn join_reasons(reasons: Vec<str>) -> str {
     out
 }
 
-pub fn evaluate(blob_hex: str, rule_args: Vec<str>) -> (str, u8) {
-    // Parse the rules first. A bad rule is a usage error.
-    let deny_names: Vec<str> = []
-    let maxfee_limits: Vec<u64> = []
-    let maxamount_limits: Vec<u64> = []
+struct RuleSet {
+    deny_names: Vec<str>,
+    maxfee_limits: Vec<u64>,
+    maxamount_limits: Vec<u64>,
+    ok: bool,
+}
+
+priv fn parse_rules(rule_args: Vec<str>) -> RuleSet {
+    let rs = RuleSet { deny_names: [], maxfee_limits: [], maxamount_limits: [], ok: true }
     let ri: u64 = 0
     while ri < rule_args.len() {
         let rule = rule_args[ri]
         if rule.starts_with("deny:") {
             let name = rule[5..rule.len()]
-            if name.len() == 0 { return ("WARD_ERROR usage", 2) }
-            deny_names.push(name.clone())
+            if name.len() == 0 {
+                rs.ok = false
+                return rs
+            }
+            rs.deny_names.push(name.clone())
         } else if rule.starts_with("maxfee:") {
             let rest = rule[7..rule.len()]
             match parse_limit(rest) {
-                Option.Some(v) => maxfee_limits.push(v),
-                Option.None => return ("WARD_ERROR usage", 2),
+                Option.Some(v) => rs.maxfee_limits.push(v),
+                Option.None => {
+                    rs.ok = false
+                    return rs
+                }
             }
         } else if rule.starts_with("maxamount:") {
             let rest = rule[10..rule.len()]
             match parse_limit(rest) {
-                Option.Some(v) => maxamount_limits.push(v),
-                Option.None => return ("WARD_ERROR usage", 2),
+                Option.Some(v) => rs.maxamount_limits.push(v),
+                Option.None => {
+                    rs.ok = false
+                    return rs
+                }
             }
         } else {
-            return ("WARD_ERROR usage", 2)
+            rs.ok = false
+            return rs
         }
         ri = ri + 1
     }
+    rs
+}
+
+// The full signature state of a decoded transaction. The
+// states are unsigned, single_signed, multisigned, and
+// malformed. A Signers array with no signer objects is
+// malformed. A signer object without an account, a public
+// key, or a signature is malformed. An empty TxnSignature
+// with no Signers array is malformed. A non-empty
+// TxnSignature or a non-empty SigningPubKey without a
+// Signers array is single_signed. A Signers array of
+// well-formed signer objects is multisigned.
+//
+// Shared-package debt: blood-xrpl exports no signature-state
+// classifier in this version. This implementation is local.
+// Blood Covenant holds an exact copy. The classifier belongs
+// in the shared package. The debt stands recorded in both
+// chapters until the package exports it.
+pub fn signature_state(fields: Vec<xrpl.Field>) -> str {
+    match xrpl.find_field(fields, 15, 3) {
+        Option.Some(signers) => {
+            if signers.children.len() == 0 { return "malformed" }
+            for child in signers.children {
+                if child.type_code != 14 { return "malformed" }
+                match xrpl.find_field(child.children, 8, 1) {
+                    Option.Some(acct) => {
+                        if acct.raw.len() != 20 { return "malformed" }
+                    }
+                    Option.None => return "malformed",
+                }
+                match xrpl.find_field(child.children, 7, 3) {
+                    Option.Some(pk) => {
+                        if pk.raw.len() == 0 { return "malformed" }
+                    }
+                    Option.None => return "malformed",
+                }
+                match xrpl.find_field(child.children, 7, 4) {
+                    Option.Some(sg) => {
+                        if sg.raw.len() == 0 { return "malformed" }
+                    }
+                    Option.None => return "malformed",
+                }
+            }
+            return "multisigned"
+        }
+        Option.None => {}
+    }
+    match xrpl.find_field(fields, 7, 4) {
+        Option.Some(sig) => {
+            if sig.raw.len() == 0 { return "malformed" }
+            return "single_signed"
+        }
+        Option.None => {}
+    }
+    match xrpl.find_field(fields, 7, 3) {
+        Option.Some(pk) => {
+            if pk.raw.len() > 0 { return "single_signed" }
+        }
+        Option.None => {}
+    }
+    "unsigned"
+}
+
+pub fn evaluate(blob_hex: str, rule_args: Vec<str>) -> (str, u8) {
+    // Parse the rules first. A bad rule is a usage error.
+    let rs = parse_rules(rule_args)
+    if !rs.ok { return ("WARD_ERROR usage", 2) }
+    let deny_names: Vec<str> = rs.deny_names
+    let maxfee_limits: Vec<u64> = rs.maxfee_limits
+    let maxamount_limits: Vec<u64> = rs.maxamount_limits
     // Decode the hex text. A failure is a bad blob.
     let bytes: Vec<u8> = []
     match hex_decode(blob_hex) {
@@ -237,12 +327,292 @@ pub fn evaluate(blob_hex: str, rule_args: Vec<str>) -> (str, u8) {
     ("WARD verdict=blocked reasons=$joined2", 1)
 }
 
+// ------------------------------------------------------------------
+// The strict profile. The strict profile is the pre-signing
+// gate. The limited profile above is for inspection only.
+//
+// The strict profile examines a canonical transaction
+// representation. The strict profile rejects a transaction
+// when any of these facts stands.
+//   A field stands twice.
+//   The transaction type has no name in the table.
+//   The transaction type stands outside the supported set.
+//   A field stands outside the supported set for the type.
+//   A field has no name in the definitions.
+//   The representation is not canonical.
+//   A signature stands in any form.
+//   A required field is absent.
+//   A nested structure stands at the top level.
+// The strict profile assumes no unknown field or structure
+// is harmless. The strict profile applies the caller rules
+// too. The supported types are Payment, TrustSet,
+// OfferCreate, and AccountSet.
+//
+// Strict reasons:
+//   strict_unknown_type
+//   strict_unsupported_type:<TxTypeName>
+//   strict_signed
+//   strict_multisigned
+//   strict_malformed_signature
+//   strict_duplicate_field:<FieldName>
+//   strict_unknown_field:<type>/<code>
+//   strict_nested_field:<FieldName>
+//   strict_unsupported_field:<FieldName>
+//   strict_missing_field:<FieldName>
+//   strict_noncanonical
+// A refusal names the defect. A refusal never prints the
+// rejected field value.
+//
+// Output:
+//   Clear:   WARD verdict=clear profile=strict
+//            type=<TxTypeName> fields=<count>. Exit 0.
+//   Blocked: WARD verdict=blocked profile=strict
+//            reasons=<comma-joined reasons>. Exit 1.
+//   Bad blob and bad usage match the limited profile.
+
+priv fn strict_supported(type_name: str) -> bool {
+    type_name == "Payment" || type_name == "TrustSet"
+        || type_name == "OfferCreate" || type_name == "AccountSet"
+}
+
+priv fn strict_allowed(type_name: str, name: str) -> bool {
+    if name == "TransactionType" || name == "Flags" || name == "Sequence"
+        || name == "AccountTxnID" || name == "LastLedgerSequence"
+        || name == "SigningPubKey" || name == "Fee" || name == "Account"
+        || name == "SourceTag" || name == "OperationLimit"
+        || name == "NetworkID" || name == "TxnSignature"
+        || name == "Signers" {
+        return true
+    }
+    if type_name == "Payment" {
+        return name == "Amount" || name == "Destination"
+            || name == "DestinationTag" || name == "InvoiceID"
+            || name == "SendMax" || name == "DeliverMin"
+            || name == "DeliverMax"
+    }
+    if type_name == "TrustSet" {
+        return name == "LimitAmount" || name == "QualityIn"
+            || name == "QualityOut"
+    }
+    if type_name == "OfferCreate" {
+        return name == "TakerGets" || name == "TakerPays"
+            || name == "Expiration" || name == "OfferSequence"
+    }
+    if type_name == "AccountSet" {
+        return name == "ClearFlag" || name == "SetFlag" || name == "Domain"
+            || name == "EmailHash" || name == "MessageKey"
+            || name == "TransferRate" || name == "TickSize"
+            || name == "NFTokenMinter"
+    }
+    false
+}
+
+priv fn strict_required(type_name: str) -> Vec<str> {
+    let req: Vec<str> = ["TransactionType", "Account", "Fee", "Sequence"]
+    if type_name == "Payment" {
+        req.push("Amount")
+        req.push("Destination")
+    }
+    if type_name == "TrustSet" { req.push("LimitAmount") }
+    if type_name == "OfferCreate" {
+        req.push("TakerGets")
+        req.push("TakerPays")
+    }
+    req
+}
+
+pub fn evaluate_strict(blob_hex: str, rule_args: Vec<str>) -> (str, u8) {
+    let rs = parse_rules(rule_args)
+    if !rs.ok { return ("WARD_ERROR usage", 2) }
+    // Uppercase hex text is not the canonical text form.
+    let noncanonical: bool = false
+    let ci: u64 = 0
+    while ci < blob_hex.len() {
+        let c: u8 = blob_hex.byte(ci)
+        if c >= 65u8 && c <= 70u8 { noncanonical = true }
+        ci = ci + 1
+    }
+    let bytes: Vec<u8> = []
+    match hex_decode(blob_hex) {
+        Option.Some(b) => bytes = b,
+        Option.None => return ("WARD_ERROR bad_blob", 2),
+    }
+    let fields: Vec<xrpl.Field> = []
+    match xrpl.decode_blob(bytes) {
+        Option.Some(fs) => fields = fs,
+        Option.None => return ("WARD_ERROR bad_blob", 2),
+    }
+    if fields.len() == 0 { return ("WARD_ERROR bad_blob", 2) }
+    let field_count: u64 = fields.len()
+    // Canonical order stands non-decreasing by type code and
+    // then by field code. A drop in order is not canonical.
+    let oi: u64 = 1
+    while oi < fields.len() {
+        let prev = fields[oi - 1]
+        let cur = fields[oi]
+        if cur.type_code < prev.type_code
+            || (cur.type_code == prev.type_code && cur.field_code < prev.field_code) {
+            noncanonical = true
+        }
+        oi = oi + 1
+    }
+    // The re-encoded fields must equal the input bytes. A
+    // non-minimal header or length prefix fails this check.
+    let re = xrpl.reencode_fields(fields)
+    if re.len() != bytes.len() {
+        noncanonical = true
+    } else {
+        let bi: u64 = 0
+        while bi < bytes.len() {
+            if re[bi] != bytes[bi] { noncanonical = true }
+            bi = bi + 1
+        }
+    }
+    let reasons: Vec<str> = []
+    let has_type: bool = false
+    let type_name: str = ""
+    match xrpl.find_field(fields, 1, 2) {
+        Option.Some(tf) => {
+            has_type = true
+            match xrpl.field_u16(tf) {
+                Option.Some(v) => type_name = xrpl.tx_type_name(v),
+                Option.None => type_name = "",
+            }
+        }
+        Option.None => {}
+    }
+    let supported: bool = has_type && strict_supported(type_name)
+    if has_type && type_name.len() == 0 {
+        reasons.push("strict_unknown_type")
+    } else if has_type && !supported {
+        reasons.push("strict_unsupported_type:$type_name")
+    }
+    let state = signature_state(fields)
+    if state == "single_signed" {
+        reasons.push("strict_signed")
+    } else if state == "multisigned" {
+        reasons.push("strict_multisigned")
+    } else if state == "malformed" {
+        reasons.push("strict_malformed_signature")
+    }
+    let i: u64 = 0
+    while i < fields.len() {
+        let f = fields[i]
+        let name: str = xrpl.field_name(f.type_code, f.field_code)
+        let label: str = if name.len() > 0 { name } else { "${f.type_code}/${f.field_code}" }
+        let j: u64 = 0
+        let dup: bool = false
+        while j < i {
+            if fields[j].type_code == f.type_code && fields[j].field_code == f.field_code {
+                dup = true
+            }
+            j = j + 1
+        }
+        if dup { reasons.push("strict_duplicate_field:$label") }
+        if name.len() == 0 {
+            reasons.push("strict_unknown_field:${f.type_code}/${f.field_code}")
+        } else {
+            if (f.type_code == 14 || f.type_code == 15) && name != "Signers" {
+                reasons.push("strict_nested_field:$name")
+            }
+            if supported && f.type_code != 14 && f.type_code != 15
+                && !strict_allowed(type_name, name) {
+                reasons.push("strict_unsupported_field:$name")
+            }
+            let di: u64 = 0
+            while di < rs.deny_names.len() {
+                if rs.deny_names[di] == name {
+                    reasons.push("denied_field:$name")
+                }
+                di = di + 1
+            }
+            if name == "Fee" && rs.maxfee_limits.len() > 0 {
+                let fi: u64 = 0
+                while fi < rs.maxfee_limits.len() {
+                    let lim: u64 = rs.maxfee_limits[fi]
+                    match xrpl.field_amount(f) {
+                        Option.Some(a) => {
+                            if a.native {
+                                if a.drops > lim {
+                                    reasons.push("fee_above:${a.drops}:${lim}")
+                                }
+                            } else {
+                                reasons.push("amount_not_native")
+                            }
+                        }
+                        Option.None => reasons.push("amount_not_native"),
+                    }
+                    fi = fi + 1
+                }
+            }
+            if name == "Amount" && rs.maxamount_limits.len() > 0 {
+                let ai: u64 = 0
+                while ai < rs.maxamount_limits.len() {
+                    let lim: u64 = rs.maxamount_limits[ai]
+                    match xrpl.field_amount(f) {
+                        Option.Some(a) => {
+                            if a.native {
+                                if a.drops > lim {
+                                    reasons.push("amount_above:${a.drops}:${lim}")
+                                }
+                            } else {
+                                reasons.push("amount_not_native")
+                            }
+                        }
+                        Option.None => reasons.push("amount_not_native"),
+                    }
+                    ai = ai + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    if !has_type || supported {
+        let req = strict_required(if supported { type_name } else { "" })
+        let qi: u64 = 0
+        while qi < req.len() {
+            let want = req[qi]
+            let found: bool = false
+            let fi2: u64 = 0
+            while fi2 < fields.len() {
+                if xrpl.field_name(fields[fi2].type_code, fields[fi2].field_code) == want {
+                    found = true
+                }
+                fi2 = fi2 + 1
+            }
+            if !found { reasons.push("strict_missing_field:$want") }
+            qi = qi + 1
+        }
+    }
+    if noncanonical { reasons.push("strict_noncanonical") }
+    if reasons.len() == 0 {
+        return ("WARD verdict=clear profile=strict type=$type_name fields=$field_count", 0)
+    }
+    let joined = join_reasons(reasons)
+    ("WARD verdict=blocked profile=strict reasons=$joined", 1)
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() == 0 {
             std.sys.Stdio.write_out("WARD_ERROR usage\n")?
             2
+        } else if args[0] == "strict" {
+            if args.len() < 2 {
+                std.sys.Stdio.write_out("WARD_ERROR usage\n")?
+                2
+            } else {
+                let rules: Vec<str> = []
+                let i: u64 = 2
+                while i < args.len() {
+                    rules.push(args[i].clone())
+                    i = i + 1
+                }
+                let (line, code) = evaluate_strict(args[1].clone(), rules)
+                std.sys.Stdio.write_out("${line}\n")?
+                code
+            }
         } else {
             let rules: Vec<str> = []
             let i: u64 = 1
@@ -341,4 +711,85 @@ test "a duplicate field still decodes and counts" {
     let (line, code) = evaluate("12000024000000002400000001", [])
     assert code == 0
     assert line == "WARD verdict=clear type=Payment fields=3"
+}
+
+test "strict profile clears a valid unsigned payment" {
+    let blob = "120000228000000024000c16d66140000000000f424068400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (line, code) = evaluate_strict(blob, [])
+    assert code == 0
+    assert line == "WARD verdict=clear profile=strict type=Payment fields=8"
+    let (l2, c2) = evaluate_strict(blob, ["maxfee:9"])
+    assert c2 == 1
+    assert l2 == "WARD verdict=blocked profile=strict reasons=fee_above:10:9"
+}
+
+test "strict profile rejects a duplicate field" {
+    let blob = "120000228000000024000c16d66140000000000f424068400000000000000a68400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (line, code) = evaluate_strict(blob, [])
+    assert code == 1
+    assert line == "WARD verdict=blocked profile=strict reasons=strict_duplicate_field:Fee"
+}
+
+test "strict profile rejects an unknown type and an unsupported field" {
+    let pay = "120000228000000024000c16d66140000000000f424068400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let unknown = "1203e7228000000024000c16d66140000000000f424068400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (l1, c1) = evaluate_strict(unknown, [])
+    assert c1 == 1
+    assert l1 == "WARD verdict=blocked profile=strict reasons=strict_unknown_type"
+    let domain = "120000228000000024000c16d66140000000000f424068400000000000000a7300770b6578616d706c652e636f6d8114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (l2, c2) = evaluate_strict(domain, [])
+    assert c2 == 1
+    assert l2 == "WARD verdict=blocked profile=strict reasons=strict_unsupported_field:Domain"
+    let (l3, _) = evaluate_strict(pay, [])
+    assert l3 == "WARD verdict=clear profile=strict type=Payment fields=8"
+}
+
+test "strict profile rejects signed and multisigned blobs" {
+    let signed = "120000228000000024000c16d66140000000000f424068400000000000000a7321ed25d815a2f32d680cc24af5e2a33afb45d87cbcb8b8284822f9ecc424e36a47897440abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab8114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (l1, c1) = evaluate_strict(signed, [])
+    assert c1 == 1
+    assert l1 == "WARD verdict=blocked profile=strict reasons=strict_signed"
+    let multi = "120000228000000024000c16d66140000000000f424068400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191f3e0107321ed25d815a2f32d680cc24af5e2a33afb45d87cbcb8b8284822f9ecc424e36a47897440abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab8114a8683dc013f856accdd629e0730e9fbb707d0d1be1f1"
+    let (l2, c2) = evaluate_strict(multi, [])
+    assert c2 == 1
+    assert l2 == "WARD verdict=blocked profile=strict reasons=strict_multisigned"
+}
+
+test "strict profile rejects malformed signature states" {
+    let pay = "120000228000000024000c16d66140000000000f424068400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (l1, c1) = evaluate_strict("${pay}f3f1", [])
+    assert c1 == 1
+    assert l1 == "WARD verdict=blocked profile=strict reasons=strict_malformed_signature"
+    let empty_sig = "120000228000000024000c16d66140000000000f424068400000000000000a730074008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (l2, c2) = evaluate_strict(empty_sig, [])
+    assert c2 == 1
+    assert l2 == "WARD verdict=blocked profile=strict reasons=strict_malformed_signature"
+}
+
+test "strict profile rejects missing fields and nested structures" {
+    let nofee = "120000228000000024000c16d66140000000000f424073008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (l1, c1) = evaluate_strict(nofee, [])
+    assert c1 == 1
+    assert l1 == "WARD verdict=blocked profile=strict reasons=strict_missing_field:Fee"
+    let memo = "120000228000000024000c16d66140000000000f424068400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191f9ea7c04747970657d0568656c6c6fe1f1"
+    let (l2, c2) = evaluate_strict(memo, [])
+    assert c2 == 1
+    assert l2 == "WARD verdict=blocked profile=strict reasons=strict_nested_field:Memos"
+}
+
+test "strict profile rejects noncanonical representations" {
+    let pay = "120000228000000024000c16d66140000000000f424068400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (l1, c1) = evaluate_strict("0001020000228000000024000c16d66140000000000f424068400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191", [])
+    assert c1 == 1
+    assert l1 == "WARD verdict=blocked profile=strict reasons=strict_noncanonical"
+    let unsorted = "12000024000c16d622800000006140000000000f424068400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (l2, c2) = evaluate_strict(unsorted, [])
+    assert c2 == 1
+    assert l2 == "WARD verdict=blocked profile=strict reasons=strict_noncanonical"
+    let upper = "120000228000000024000C16D66140000000000F424068400000000000000A73008114A8683DC013F856ACCDD629E0730E9FBB707D0D1B8314629CCC144AC8464561F11D8870A57DC376A0D191"
+    let (l3, c3) = evaluate_strict(upper, [])
+    assert c3 == 1
+    assert l3 == "WARD verdict=blocked profile=strict reasons=strict_noncanonical"
+    let (l4, c4) = evaluate_strict(pay, [])
+    assert c4 == 0
 }

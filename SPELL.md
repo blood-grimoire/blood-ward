@@ -18,7 +18,7 @@ Ward never signs. Ward never submits. The spell holds no keys. The spell holds n
 
 - **Stance:** Jailed.
 - **Declared capabilities:** `std.sys.Stdio` only. The shared xrpl package declares caps `[]` in its own package file. This spell declares caps `[]` for that dependency.
-- **Enforced restriction:** the Blood compiler enforces the capability jail. The spell declares no Fs, Env, or Net service, and `main` provides none, so the compiled binary cannot read files, read the environment, or open a socket. No other mechanism restricts this spell, and none is claimed.
+- **Enforced restriction:** the Blood compiler enforces the capability jail. The spell declares no Fs, Env, or Net service, and `main` provides none, so the compiled binary cannot read files, read the environment, or open a socket. No other mechanism restricts this spell, and none is claimed. The jail is compiler capability enforcement. The jail is not OS confinement. No sandbox and no container is claimed.
 
 ## Protocol
 
@@ -85,15 +85,55 @@ WARD_ERROR usage
 
 Usage is bad when no blob argument stands on the command line, or when a rule breaks the rule forms on this page.
 
+## The two profiles
+
+The spell has two profiles. The limited profile is the default profile. The limited profile is for inspection. The strict profile is the pre-signing gate. The strict profile runs with the word `strict` before the blob. The usage is `blood_ward strict <blob-hex> [rule ...]`.
+
+The limited profile keeps the behavior on this page. The limits below belong to the limited profile. The strict profile rejects the facts the limited profile tolerates.
+
+## The strict profile
+
+The strict profile examines a canonical transaction representation. The strict profile applies the caller rules. The strict profile adds these rejections.
+
+1. A field that stands twice earns `strict_duplicate_field:<FieldName>`.
+2. A transaction type with no name in the table earns `strict_unknown_type`.
+3. A transaction type outside the supported set earns `strict_unsupported_type:<TxTypeName>`. The supported set is Payment, TrustSet, OfferCreate, and AccountSet.
+4. A field outside the supported set for the transaction type earns `strict_unsupported_field:<FieldName>`.
+5. A field with no name in the definitions earns `strict_unknown_field:<type>/<code>`.
+6. A noncanonical representation earns `strict_noncanonical`. Canonical form needs lowercase hex text. Canonical form needs fields in canonical order. Canonical form needs the re-encoded fields to equal the input bytes.
+7. A single signed transaction earns `strict_signed`. A multisigned transaction earns `strict_multisigned`. The Signers array counts as a signature. A malformed signature state earns `strict_malformed_signature`. An empty Signers array is malformed. A signer object with a missing part is malformed. An empty TxnSignature with no Signers array is malformed.
+8. A missing required field earns `strict_missing_field:<FieldName>`. Every supported type requires TransactionType, Account, Fee, and Sequence. Payment also requires Amount and Destination. TrustSet also requires LimitAmount. OfferCreate also requires TakerGets and TakerPays.
+9. A nested structure at the top level earns `strict_nested_field:<FieldName>`. The Signers array is the one exception. The signature rule judges the Signers array.
+
+The strict profile assumes no unknown field or structure is harmless. A strict refusal names the defect. A strict refusal never prints the rejected field value.
+
+A clear strict verdict earns one line. The exit code is 0.
+
+```
+WARD verdict=clear profile=strict type=<TxTypeName> fields=<count>
+```
+
+A blocked strict verdict earns one line. The exit code is 1.
+
+```
+WARD verdict=blocked profile=strict reasons=<comma-joined reasons>
+```
+
+Strict reasons stand in a fixed order. The type reasons stand first. The signature reason stands next. The field reasons stand in field order. The missing field reasons stand next. The noncanonical reason stands last.
+
+## Shared package debt
+
+The shared xrpl package exports no signature state classifier. This spell holds a local classifier. Blood Covenant holds an exact copy. The classifier belongs in the shared package. The debt stands recorded here and in the Covenant chapter.
+
 ## Limits
 
-The spell judges top level fields only. A prohibited field inside a nested object does not earn a ward reason in this version. The chapter states this limit in the open. The spell imposes no blob size limit of its own. The whole blob is held in memory.
+The limited profile judges top level fields only. A prohibited field inside a nested object does not earn a ward reason in the limited profile. The chapter states this limit in the open. The spell imposes no blob size limit of its own. The whole blob is held in memory.
 
 ## Failure modes
 
 - A malformed blob is an error line, not a crash.
-- A duplicate field decodes and counts. The ward applies to each copy in field order.
-- A transaction type code with no name in the table renders as its decimal code in a clear verdict.
+- A duplicate field decodes and counts in the limited profile. The ward applies to each copy in field order. The strict profile rejects a duplicate field.
+- A transaction type code with no name in the table renders as its decimal code in a clear verdict in the limited profile. The strict profile rejects an unknown transaction type.
 - The spell makes no judgement about whether a clear transaction is wise, funded, or valid on a ledger. A clear verdict means only that no ward rule fired.
 
 ## Communion battery
