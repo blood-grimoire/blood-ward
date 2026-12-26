@@ -1,0 +1,344 @@
+namespace blood_ward
+
+// Blood Ward — a jailed policy gate over a serialized XRPL
+// transaction blob, written in Blood, of the blood-grimoire house.
+// A Ledger-writing spell. The spell rejects prohibited transaction
+// fields before a transaction moves further.
+//
+// Stdio-only by construction: main declares no Fs, Env or Net
+// service beyond the argument and stdio host, so the compiler
+// proves this tool cannot read files, read the environment, or
+// phone home. The spell never signs. The spell never submits.
+// The spell holds no keys.
+//
+// The blob decodes through the shared xrpl package. The package
+// is a path dependency. No package code is copied into this spell.
+// The package declares caps [] in its own package file. This
+// spell declares caps [] for the dependency. The spell reach is
+// Stdio only.
+//
+// Usage: blood_ward <blob-hex> [rule ...]
+//   Each rule is one of:
+//     deny:<FieldName>   block when the field is present
+//     maxfee:<drops>     block when Fee exceeds the limit
+//     maxamount:<drops>  block when Amount exceeds the limit
+//
+// The default ward is always on. The default ward is not
+// removable.
+//   A blob with a TxnSignature field is blocked. The reason is
+//   signed_blob.
+//   A field with no name in the definitions is blocked. The
+//   reason is unknown_field:<type>/<code>.
+//   A blob with no TransactionType field is blocked. The reason
+//   is no_type.
+//
+// Rule reasons:
+//   denied_field:<FieldName>
+//   fee_above:<fee>:<limit>
+//   amount_above:<amount>:<limit>
+//   amount_not_native — an Amount field under a maxamount rule,
+//   or a Fee field under a maxfee rule, is not in native drops
+//   form. The spell never passes what it cannot measure.
+//
+// Output:
+//   Clear:   WARD verdict=clear type=<TxTypeName> fields=<count>
+//            Exit 0.
+//   Blocked: WARD verdict=blocked reasons=<comma-joined reasons>
+//            Exit 1. Reasons stand in field order. The no_type
+//            reason stands first. It names an absence.
+//   Bad blob: WARD_ERROR bad_blob. Exit 2.
+//   Bad usage: WARD_ERROR usage. Exit 2.
+//
+// Field values read from the decoded field stream. The field
+// count is the top level field count. Nested fields do not
+// raise the count. The ward judges top level fields only.
+
+priv fn nibble(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return Option<u8>.Some(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return Option<u8>.Some(c - 87u8) }
+    if c >= 65u8 && c <= 70u8 { return Option<u8>.Some(c - 55u8) }
+    Option<u8>.None
+}
+
+priv fn hex_decode(s: str) -> Option<Vec<u8>> {
+    if s.len() == 0 { return Option<Vec<u8>>.None }
+    if s.len() % 2 != 0 { return Option<Vec<u8>>.None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        match nibble(s.byte(i)) {
+            Option.Some(hi) => {
+                match nibble(s.byte(i + 1)) {
+                    Option.Some(lo) => out.push(hi * 16u8 + lo),
+                    Option.None => return Option<Vec<u8>>.None,
+                }
+            }
+            Option.None => return Option<Vec<u8>>.None,
+        }
+        i = i + 2
+    }
+    Option<Vec<u8>>.Some(out)
+}
+
+priv fn parse_limit(s: str) -> Option<u64> {
+    if s.len() == 0 { return Option<u64>.None }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c < 48u8 || c > 57u8 { return Option<u64>.None }
+        let d: u64 = (c - 48u8).to_u64()
+        if n > (18446744073709551615u64 - d) / 10 { return Option<u64>.None }
+        n = n * 10 + d
+        i = i + 1
+    }
+    Option<u64>.Some(n)
+}
+
+priv fn join_reasons(reasons: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < reasons.len() {
+        if i > 0 { out.push(",") }
+        out.push(reasons[i])
+        i = i + 1
+    }
+    out
+}
+
+pub fn evaluate(blob_hex: str, rule_args: Vec<str>) -> (str, u8) {
+    // Parse the rules first. A bad rule is a usage error.
+    let deny_names: Vec<str> = []
+    let maxfee_limits: Vec<u64> = []
+    let maxamount_limits: Vec<u64> = []
+    let ri: u64 = 0
+    while ri < rule_args.len() {
+        let rule = rule_args[ri]
+        if rule.starts_with("deny:") {
+            let name = rule[5..rule.len()]
+            if name.len() == 0 { return ("WARD_ERROR usage", 2) }
+            deny_names.push(name.clone())
+        } else if rule.starts_with("maxfee:") {
+            let rest = rule[7..rule.len()]
+            match parse_limit(rest) {
+                Option.Some(v) => maxfee_limits.push(v),
+                Option.None => return ("WARD_ERROR usage", 2),
+            }
+        } else if rule.starts_with("maxamount:") {
+            let rest = rule[10..rule.len()]
+            match parse_limit(rest) {
+                Option.Some(v) => maxamount_limits.push(v),
+                Option.None => return ("WARD_ERROR usage", 2),
+            }
+        } else {
+            return ("WARD_ERROR usage", 2)
+        }
+        ri = ri + 1
+    }
+    // Decode the hex text. A failure is a bad blob.
+    let bytes: Vec<u8> = []
+    match hex_decode(blob_hex) {
+        Option.Some(b) => bytes = b,
+        Option.None => return ("WARD_ERROR bad_blob", 2),
+    }
+    // Decode the blob through the shared xrpl package.
+    let fields: Vec<xrpl.Field> = []
+    match xrpl.decode_blob(bytes) {
+        Option.Some(fs) => fields = fs,
+        Option.None => return ("WARD_ERROR bad_blob", 2),
+    }
+    if fields.len() == 0 { return ("WARD_ERROR bad_blob", 2) }
+    let field_count: u64 = fields.len()
+    let reasons: Vec<str> = []
+    let has_type: bool = false
+    let type_name: str = ""
+    for f in fields {
+        let name: str = xrpl.field_name(f.type_code, f.field_code)
+        if name.len() == 0 {
+            reasons.push("unknown_field:${f.type_code}/${f.field_code}")
+        } else {
+            if name == "TransactionType" {
+                has_type = true
+                match xrpl.field_u16(f) {
+                    Option.Some(v) => {
+                        let tn: str = xrpl.tx_type_name(v)
+                        type_name = if tn.len() > 0 { tn } else { "${v}" }
+                    }
+                    Option.None => {
+                        type_name = ""
+                    }
+                }
+            }
+            if name == "TxnSignature" {
+                reasons.push("signed_blob")
+            }
+            let di: u64 = 0
+            while di < deny_names.len() {
+                if deny_names[di] == name {
+                    reasons.push("denied_field:$name")
+                }
+                di = di + 1
+            }
+            if name == "Fee" && maxfee_limits.len() > 0 {
+                let fi: u64 = 0
+                while fi < maxfee_limits.len() {
+                    let lim: u64 = maxfee_limits[fi]
+                    match xrpl.field_amount(f) {
+                        Option.Some(a) => {
+                            if a.native {
+                                if a.drops > lim {
+                                    reasons.push("fee_above:${a.drops}:${lim}")
+                                }
+                            } else {
+                                reasons.push("amount_not_native")
+                            }
+                        }
+                        Option.None => reasons.push("amount_not_native"),
+                    }
+                    fi = fi + 1
+                }
+            }
+            if name == "Amount" && maxamount_limits.len() > 0 {
+                let ai: u64 = 0
+                while ai < maxamount_limits.len() {
+                    let lim: u64 = maxamount_limits[ai]
+                    match xrpl.field_amount(f) {
+                        Option.Some(a) => {
+                            if a.native {
+                                if a.drops > lim {
+                                    reasons.push("amount_above:${a.drops}:${lim}")
+                                }
+                            } else {
+                                reasons.push("amount_not_native")
+                            }
+                        }
+                        Option.None => reasons.push("amount_not_native"),
+                    }
+                    ai = ai + 1
+                }
+            }
+        }
+    }
+    if !has_type {
+        let with_type: Vec<str> = []
+        with_type.push("no_type")
+        let k: u64 = 0
+        while k < reasons.len() {
+            with_type.push(reasons[k].clone())
+            k = k + 1
+        }
+        let joined = join_reasons(with_type)
+        return ("WARD verdict=blocked reasons=$joined", 1)
+    }
+    if reasons.len() == 0 {
+        return ("WARD verdict=clear type=$type_name fields=$field_count", 0)
+    }
+    let joined2 = join_reasons(reasons)
+    ("WARD verdict=blocked reasons=$joined2", 1)
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.write_out("WARD_ERROR usage\n")?
+            2
+        } else {
+            let rules: Vec<str> = []
+            let i: u64 = 1
+            while i < args.len() {
+                rules.push(args[i].clone())
+                i = i + 1
+            }
+            let (line, code) = evaluate(args[0].clone(), rules)
+            std.sys.Stdio.write_out("${line}\n")?
+            code
+        }
+    }
+}
+
+test "a plain native payment clears" {
+    let blob = "120000228000000024000c16d66140000000000f424068400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (line, code) = evaluate(blob, [])
+    assert code == 0
+    assert line == "WARD verdict=clear type=Payment fields=8"
+}
+
+test "a signed blob is blocked" {
+    let blob = "120000228000000024000c16d66140000000000f424068400000000000000a7321ed25d815a2f32d680cc24af5e2a33afb45d87cbcb8b8284822f9ecc424e36a47897440abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab8114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (line, code) = evaluate(blob, [])
+    assert code == 1
+    assert line == "WARD verdict=blocked reasons=signed_blob"
+}
+
+test "a blob with no transaction type is blocked" {
+    let blob = "240000000168400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b"
+    let (line, code) = evaluate(blob, [])
+    assert code == 1
+    assert line == "WARD verdict=blocked reasons=no_type"
+}
+
+test "an unknown field is blocked and named by its codes" {
+    let (line, code) = evaluate("120000206300000001", [])
+    assert code == 1
+    assert line == "WARD verdict=blocked reasons=unknown_field:2/99"
+}
+
+test "a denied field blocks and an absent denied field does not" {
+    let blob = "120000228000000024000c16d66140000000000f424068400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (line, code) = evaluate(blob, ["deny:Destination"])
+    assert code == 1
+    assert line == "WARD verdict=blocked reasons=denied_field:Destination"
+    let (line2, code2) = evaluate(blob, ["deny:Domain"])
+    assert code2 == 0
+    assert line2 == "WARD verdict=clear type=Payment fields=8"
+}
+
+test "the fee ceiling holds at the limit and blocks one above" {
+    let blob = "120000228000000024000c16d66140000000000f424068400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (line, code) = evaluate(blob, ["maxfee:10"])
+    assert code == 0
+    let (line2, code2) = evaluate(blob, ["maxfee:9"])
+    assert code2 == 1
+    assert line2 == "WARD verdict=blocked reasons=fee_above:10:9"
+}
+
+test "the amount ceiling holds at the limit and blocks above it" {
+    let blob = "120000228000000024000c16d66140000000000f424068400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (line, code) = evaluate(blob, ["maxamount:1000000"])
+    assert code == 0
+    let (line2, code2) = evaluate(blob, ["maxamount:999999"])
+    assert code2 == 1
+    assert line2 == "WARD verdict=blocked reasons=amount_above:1000000:999999"
+}
+
+test "an IOU amount under a maxamount rule is blocked as not native" {
+    let blob = "120000228000000024000c16d661d50462c56df9a8000000000000000000000000005553440000000000a8683dc013f856accdd629e0730e9fbb707d0d1b68400000000000000a73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+    let (line, code) = evaluate(blob, ["maxamount:1000000"])
+    assert code == 1
+    assert line == "WARD verdict=blocked reasons=amount_not_native"
+    let (line2, code2) = evaluate(blob, [])
+    assert code2 == 0
+    assert line2 == "WARD verdict=clear type=Payment fields=8"
+}
+
+test "bad blobs and bad usage name themselves" {
+    let (l1, c1) = evaluate("1200002280", [])
+    assert c1 == 2 && l1 == "WARD_ERROR bad_blob"
+    let (l2, c2) = evaluate("zz", [])
+    assert c2 == 2 && l2 == "WARD_ERROR bad_blob"
+    let (l3, c3) = evaluate("", [])
+    assert c3 == 2 && l3 == "WARD_ERROR bad_blob"
+    let (l4, c4) = evaluate("120000", ["bogus"])
+    assert c4 == 2 && l4 == "WARD_ERROR usage"
+    let (l5, c5) = evaluate("120000", ["maxfee:abc"])
+    assert c5 == 2 && l5 == "WARD_ERROR usage"
+    let (l6, c6) = evaluate("120000", ["deny:"])
+    assert c6 == 2 && l6 == "WARD_ERROR usage"
+}
+
+test "a duplicate field still decodes and counts" {
+    let (line, code) = evaluate("12000024000000002400000001", [])
+    assert code == 0
+    assert line == "WARD verdict=clear type=Payment fields=3"
+}

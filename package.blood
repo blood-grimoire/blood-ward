@@ -1,0 +1,8 @@
+Package {
+    name: "blood-ward"
+    version: "0.1.0"
+    entry: "blood_ward.main"
+    deps: [
+        Dep { name: "xrpl", source: .Path { path: "../blood-xrpl" }, caps: [] }
+    ]
+}

@@ -1,0 +1,35 @@
+name: blood-ward
+version: 0.1.0
+status: cast
+purpose: Reject prohibited transaction fields in a serialized XRPL transaction blob before the transaction moves further — the always-on default ward (signed blobs, unknown fields, missing transaction type) plus caller rules for denied fields, a fee ceiling, and an amount ceiling.
+stance: jailed
+capabilities:
+  - std.sys.Stdio
+declared_vs_enforced:
+  declared: std.sys.Stdio only; the shared xrpl package declares caps [] and this spell declares caps [] for that dependency
+  enforced: the Blood compiler's capability jail — no Fs, Env, or Net service is declared or provided, so the binary cannot read files, read the environment, or open a socket; the spell holds no key material and contains no signing or submission code path
+prohibited:
+  - network
+  - filesystem
+  - environment
+  - signing
+  - transaction_submission
+deterministic: true
+inputs:
+  argv: the blob as hex text, then zero or more rules (deny:<FieldName>, maxfee:<drops>, maxamount:<drops>)
+outputs:
+  stdout: one line — WARD verdict=clear with the transaction type name and the top level field count, or WARD verdict=blocked with the comma-joined reasons in field order, or WARD_ERROR bad_blob, or WARD_ERROR usage
+  exit_code: 0 when clear, 1 when blocked, 2 on a bad blob or bad usage
+limits:
+  input_bytes: unbounded by the spell; the whole blob is held in memory
+  execution_ms: unbounded by the spell
+  scope: top level fields only; nested fields do not earn ward reasons in this version
+verification:
+  unit_tests: { required: true, result: "pass, 10 of 10 (clear native payment, signed blob, no transaction type, unknown field, denied field present and absent, fee ceiling at and above the limit, amount ceiling at and above the limit, IOU amount under a maxamount rule, bad blob and bad usage lines, duplicate field)" }
+  negative_tests: { required: true, result: "pass, 20 of 20 systematic adversarial cases in ward.py — truncated, empty, non-hex, and odd length blobs, a duplicate field blob, a hand-assembled unknown field blob, an IOU amount under maxamount, fee and amount exactly at and one above the ceiling, denied field present and absent, a signed blob, a type-less blob, bad rule forms, and no arguments at all" }
+  property_tests: { required: true, result: "pass, the Blood verdict and exit code agree with the independent Python ward on all 84 corpus cases — seven xrpl-py encoded blobs (native, IOU, and signed Payments, a TrustSet, an OfferCreate, a fee-100 Payment, a memo Payment) under twelve rule sets each" }
+  independent_implementation: { required: true, result: "pass, ward.py agrees on every Level 1 corpus case (84 of 84) and every Level 2 adversarial case (20 of 20)" }
+  independent_review: { required: true, result: pending }
+communion:
+  speaks_to: [COM-03 support]
+  gates_passed: none — the COM battery stands 0/12
